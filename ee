@@ -1,0 +1,31 @@
+package pl.meteor;
+
+import org.bukkit.plugin.java.JavaPlugin;
+
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.Set;
+
+public class MeteorPlugin extends JavaPlugin {
+
+    private final Set<Meteor> active = new HashSet<>();
+
+    @Override
+    public void onEnable() {
+        saveDefaultConfig();
+        getCommand("meteor").setExecutor(new MeteorCommand(this));
+        getLogger().info("MeteorPlugin włączony!");
+    }
+
+    @Override
+    public void onDisable() {
+        for (Meteor m : new ArrayList<>(active)) {
+            m.stop();
+        }
+        active.clear();
+    }
+
+    public Set<Meteor> getActive() {
+        return active;
+    }
+}

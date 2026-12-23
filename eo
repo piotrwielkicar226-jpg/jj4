@@ -1,0 +1,195 @@
+package pl.meteor;
+
+import org.bukkit.Location;
+import org.bukkit.Material;
+import org.bukkit.Particle;
+import org.bukkit.Sound;
+import org.bukkit.World;
+import org.bukkit.entity.BlockDisplay;
+import org.bukkit.entity.Display;
+import org.bukkit.entity.Player;
+import org.bukkit.scheduler.BukkitRunnable;
+import org.bukkit.util.Transformation;
+import org.bukkit.util.Vector;
+import org.joml.AxisAngle4f;
+import org.joml.Vector3f;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Random;
+
+public class Meteor extends BukkitRunnable {
+
+    private static final Material[] MATERIALS = {
+            Material.MAGMA_BLOCK, Material.MAGMA_BLOCK, Material.MAGMA_BLOCK,
+            Material.BLACKSTONE, Material.NETHERRACK, Material.OBSIDIAN
+    };
+
+    private final MeteorPlugin plugin;
+    private final Player targetPlayer;
+    private final World world;
+    private final Location current;
+    private final double radius;
+    private final double speed;
+    private final boolean homing;
+    private final int maxTicks;
+
+    private Location target;
+    private Vector direction;
+
+    private final List<BlockDisplay> parts = new ArrayList<>();
+    private final List<Vector> offsets = new ArrayList<>();
+    private final Random random = new Random();
+    private int ticks = 0;
+
+    public Meteor(MeteorPlugin plugin, Player targetPlayer, double radius) {
+        this.plugin = plugin;
+        this.targetPlayer = targetPlayer;
+        this.world = targetPlayer.getWorld();
+        this.radius = radius;
+        this.speed = plugin.getConfig().getDouble("speed", 1.2);
+        this.homing = plugin.getConfig().getBoolean("homing", false);
+        this.maxTicks = plugin.getConfig().getInt("max-ticks", 600);
+
+        double dist = plugin.getConfig().getDouble("spawn-distance", 60);
+        double height = plugin.getConfig().getDouble("spawn-height", 50);
+
+        this.target = targetPlayer.getLocation().clone();
+
+        double angle = random.nextDouble() * Math.PI * 2;
+        Location start = target.clone().add(Math.cos(angle) * dist, height, Math.sin(angle) * dist);
+        start.setY(Math.min(start.getY(), world.getMaxHeight() - 5));
+
+        this.current = start;
+        this.direction = target.toVector().subtract(start.toVector()).normalize();
+
+        buildStructure();
+    }
+
+    /** Buduje kulę (sam "pancerz") z BlockDisplayów. */
+    private void buildStructure() {
+        int r = (int) Math.ceil(radius);
+        Transformation centered = new Transformation(
+                new Vector3f(-0.5f, -0.5f, -0.5f),
+                new AxisAngle4f(),
+                new Vector3f(1f, 1f, 1f),
+                new AxisAngle4f());
+
+        for (int x = -r; x <= r; x++) {
+            for (int y = -r; y <= r; y++) {
+                for (int z = -r; z <= r; z++) {
+                    double d = Math.sqrt(x * x + y * y + z * z);
+                    if (d > radius + 0.3 || d < radius - 1.2) continue;
+
+                    Material mat = MATERIALS[random.nextInt(MATERIALS.length)];
+                    Vector offset = new Vector(x, y, z);
+                    Location loc = current.clone().add(offset);
+
+                    BlockDisplay display = world.spawn(loc, BlockDisplay.class, bd -> {
+                        bd.setBlock(mat.createBlockData());
+                        bd.setTransformation(centered);
+                        bd.setBrightness(new Display.Brightness(15, 15));
+                        bd.setViewRange(4f);
+                        bd.setTeleportDuration(1);
+                        bd.setPersistent(false);
+                    });
+
+                    parts.add(display);
+                    offsets.add(offset);
+                }
+            }
+        }
+    }
+
+    public void start() {
+        plugin.getActive().add(this);
+        world.playSound(targetPlayer.getLocation(), Sound.ENTITY_WITHER_SPAWN, 1.5f, 0.6f);
+        runTaskTimer(plugin, 0L, 1L);
+    }
+
+    @Override
+    public void run() {
+        ticks++;
+
+        if (ticks > maxTicks || current.getY() < world.getMinHeight()) {
+            stop();
+            return;
+        }
+
+        // Naprowadzanie
+        if (homing && targetPlayer.isOnline() && targetPlayer.getWorld().equals(world)) {
+            target = targetPlayer.getLocation();
+            Vector dir = target.toVector().subtract(current.toVector());
+            if (dir.lengthSquared() > 0.01) {
+                direction = dir.normalize();
+            }
+        }
+
+        // Ruch
+        current.add(direction.clone().multiply(speed));
+        for (int i = 0; i < parts.size(); i++) {
+            BlockDisplay part = parts.get(i);
+            if (part.isValid()) {
+                part.teleport(current.clone().add(offsets.get(i)));
+            }
+        }
+
+        spawnEffects();
+
+        // Kolizja – sprawdzamy punkt z przodu kuli
+        Location front = current.clone().add(direction.clone().multiply(radius));
+        if (front.getBlock().getType().isSolid()) {
+            impact(front);
+        }
+    }
+
+    private void spawnEffects() {
+        double spread = radius * 0.6;
+        world.spawnParticle(Particle.FLAME, current, 40, spread, spread, spread, 0.03, null, true);
+        world.spawnParticle(Particle.LAVA, current, 8, spread, spread, spread, 0, null, true);
+
+        // Ogon za meteorytem
+        for (int i = 1; i <= 6; i++) {
+            Location trail = current.clone().subtract(direction.clone().multiply(i * radius * 0.7));
+            world.spawnParticle(Particle.FLAME, trail, 12, radius * 0.4, radius * 0.4, radius * 0.4, 0.02, null, true);
+            world.spawnParticle(Particle.LARGE_SMOKE, trail, 6, radius * 0.5, radius * 0.5, radius * 0.5, 0.01, null, true);
+        }
+
+        if (ticks % 4 == 0) {
+            world.playSound(current, Sound.ENTITY_BLAZE_SHOOT, 4f, 0.5f);
+        }
+    }
+
+    private void impact(Location loc) {
+        float power = (float) plugin.getConfig().getDouble("explosion-power", 6.0);
+        boolean fire = plugin.getConfig().getBoolean("set-fire", true);
+        boolean breakBlocks = plugin.getConfig().getBoolean("break-blocks", true);
+
+        removeParts();
+        cancel();
+        plugin.getActive().remove(this);
+
+        world.createExplosion(loc, power, fire, breakBlocks);
+        world.spawnParticle(Particle.EXPLOSION_EMITTER, loc, 5, 2, 2, 2, 0, null, true);
+        world.spawnParticle(Particle.LAVA, loc, 80, 3, 2, 3, 0, null, true);
+        world.spawnParticle(Particle.FLAME, loc, 200, 3, 2, 3, 0.15, null, true);
+        world.playSound(loc, Sound.ENTITY_GENERIC_EXPLODE, 6f, 0.5f);
+    }
+
+    private void removeParts() {
+        for (BlockDisplay p : parts) {
+            if (p.isValid()) p.remove();
+        }
+        parts.clear();
+    }
+
+    /** Zatrzymuje meteoryt bez wybuchu (np. przy wyłączaniu pluginu). */
+    public void stop() {
+        removeParts();
+        try {
+            cancel();
+        } catch (IllegalStateException ignored) {
+        }
+        plugin.getActive().remove(this);
+    }
+}
